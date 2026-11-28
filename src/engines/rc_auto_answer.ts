@@ -53,6 +53,8 @@ interface InternalLessonSession {
   solvedCount: number;
   startedAt: string;
   lastActivityAt: string;
+  midClassLocationInFlight: boolean;
+  lastMidClassLocationAtMs: number;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -273,6 +275,8 @@ export class RcAutoAnswerEngine {
       solvedCount: 0,
       startedAt: nowIso,
       lastActivityAt: nowIso,
+      midClassLocationInFlight: false,
+      lastMidClassLocationAtMs: 0,
     };
 
     this.sessions.set(sessionKey, session);
@@ -519,8 +523,23 @@ export class RcAutoAnswerEngine {
         break;
       }
 
-      case 'locationcheckin': {
+      case 'locationcheckin':
+      case 'locationcheckinext': {
         await this.handleMidClassLocationCheckIn(session, data);
+        break;
+      }
+
+      case 'notification': {
+        const notifications = Array.isArray(data.notifications)
+          ? data.notifications
+          : [];
+        const hasLocationNeedSign = notifications.some((item) => {
+          const rec = asRecord(item);
+          return rec?.code === 'location_checkin_need_sign';
+        });
+        if (hasLocationNeedSign) {
+          await this.handleMidClassLocationCheckIn(session, data);
+        }
         break;
       }
 
@@ -532,17 +551,27 @@ export class RcAutoAnswerEngine {
 
   private async handleMidClassLocationCheckIn(
     session: InternalLessonSession,
-    wsData: Record<string, unknown>
+    wsData: Record<string, unknown>,
+    onlyIfPending = false
   ): Promise<void> {
     const account = this.getFreshAccount(session);
     if (!account || !session.bearerToken) return;
+    if (session.midClassLocationInFlight) return;
+    const nowMs = Date.now();
+    if (
+      session.lastMidClassLocationAtMs > 0 &&
+      nowMs - session.lastMidClassLocationAtMs < 6000
+    ) {
+      return;
+    }
+    session.midClassLocationInFlight = true;
     try {
       const client = new RainClassroomClient(account, (cookies) => {
         this.db.updateAccountCookies(account.accountKey, cookies);
       });
       const eligibility = await client.getLocationCheckInEligibility(
         session.bearerToken,
-        wsData
+        onlyIfPending ? undefined : wsData
       );
       if (!requiresPendingLocationSignIn(eligibility)) return;
 
@@ -575,6 +604,7 @@ export class RcAutoAnswerEngine {
         loc.address
       );
       if (asInt(res.code) === 0) {
+        session.lastMidClassLocationAtMs = Date.now();
         this.db.addLog({
           accountKey: account.accountKey,
           accountName: account.name,
@@ -592,6 +622,8 @@ export class RcAutoAnswerEngine {
         'rc-ws',
         `课中定位签到失败 (${session.courseTitle}): ${String(err)}`
       );
+    } finally {
+      session.midClassLocationInFlight = false;
     }
   }
 
@@ -626,6 +658,9 @@ export class RcAutoAnswerEngine {
       session.currentPresentationId = targetPres;
       await this.ensurePresentationLoaded(session, targetPres);
     }
+
+    // 断线重连或中途进班时检查是否已有进行中的课中定位签到
+    void this.handleMidClassLocationCheckIn(session, {}, true);
 
     if (historicalProblems.length === 0) return;
 

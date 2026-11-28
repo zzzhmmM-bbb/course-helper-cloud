@@ -26,6 +26,7 @@ import {
   fuzzyMatchOnlineCourse,
 } from '../src/engines/scheduler.js';
 import {
+  RainClassroomClient,
   parseLocationEligibility,
   requiresPendingLocationSignIn,
 } from '../src/protocols/rainclassroom.js';
@@ -1343,6 +1344,143 @@ describe('RainClassroom same-class reopen guard (防试探重签护航)', () => 
         await new Promise<void>((resolve) => server.close(() => resolve()));
         scheduler.stop();
         rcAutoAnswer.shutdown();
+        db.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles mid-class locationcheckinext and notification(location_checkin_need_sign) with dedup', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-rc-midloc-'));
+    try {
+      const db = new CloudDatabase({
+        dataDir: tmpDir,
+        encryptionKey: 'midloc-secret-key-32-chars-minimum!',
+      });
+      const logger = new Logger('error');
+      const engine = new RcAutoAnswerEngine(db, logger);
+
+      db.seedNewAccount({
+        accountKey: 'rc:changjiang_889900',
+        platform: 'rainClassroom',
+        server: 'changjiang',
+        uid: '889900',
+        name: '李四',
+        cookies: { sessionid: 'midloc_sess' },
+        config: { timetable: [], reservations: [] },
+        device: { deviceId: 'dev_midloc_phone' },
+      });
+
+      const submitted: Array<{ lessonId: string; lat: number; lng: number }> = [];
+      const origElig = RainClassroomClient.prototype.getLocationCheckInEligibility;
+      const origSubmit = RainClassroomClient.prototype.submitLocationCheckIn;
+
+      RainClassroomClient.prototype.getLocationCheckInEligibility = async () => ({
+        code: 0,
+        msg: 'ok',
+        needLocationSignIn: true,
+        signed: false,
+        canSign: true,
+        centerLat: 22.0498,
+        centerLng: 113.4012,
+        radius: 150,
+        address: '珠海科技学院 教学楼A201',
+        raw: {},
+      });
+      RainClassroomClient.prototype.submitLocationCheckIn = async (
+        _token,
+        lessonId,
+        lat,
+        lng
+      ) => {
+        submitted.push({ lessonId, lat, lng });
+        return { code: 0, msg: 'ok' };
+      };
+
+      try {
+        const fakeSession = {
+          sessionKey: 'rc:changjiang_889900::L901',
+          accountKey: 'rc:changjiang_889900',
+          accountName: '李四',
+          lessonId: 'L901',
+          courseId: 'C901',
+          courseTitle: '离散数学',
+          classroom: 'A201',
+          bearerToken: 'fake-bearer',
+          lessonToken: 'fake-lesson',
+          watchOnly: true,
+          guardLocationFallback: null,
+          ws: null,
+          isConnected: true,
+          paused: false,
+          isFinished: false,
+          disposed: false,
+          reconnectAttempts: 0,
+          reconnectTimer: null,
+          healthTimer: null,
+          delayTimers: new Map(),
+          inFlightProblemIds: new Set(),
+          problemUnlockedAt: new Map(),
+          problemLimits: new Map(),
+          presentations: new Map(),
+          currentPresentationId: null,
+          currentSlideIndex: 0,
+          solvedCount: 0,
+          startedAt: new Date().toISOString(),
+          lastActivityAt: new Date().toISOString(),
+          midClassLocationInFlight: false,
+          lastMidClassLocationAtMs: 0,
+        };
+
+        // 1) locationcheckinext 触发课中自动定位
+        await (
+          engine as unknown as {
+            onMessage: (s: unknown, raw: string) => Promise<void>;
+          }
+        ).onMessage(
+          fakeSession,
+          JSON.stringify({
+            op: 'locationcheckinext',
+            lat: 22.0498,
+            lng: 113.4012,
+          })
+        );
+        assert.equal(submitted.length, 1);
+        assert.equal(submitted[0].lessonId, 'L901');
+
+        // 2) 紧随其后的 notification(location_checkin_need_sign) 在 6s 冷却期内去重不重复提交
+        await (
+          engine as unknown as {
+            onMessage: (s: unknown, raw: string) => Promise<void>;
+          }
+        ).onMessage(
+          fakeSession,
+          JSON.stringify({
+            op: 'notification',
+            notifications: [{ code: 'location_checkin_need_sign' }],
+          })
+        );
+        assert.equal(submitted.length, 1);
+
+        // 3) 冷却期过后，单独的 notification(location_checkin_need_sign) 也能独立触发定位提交
+        fakeSession.lastMidClassLocationAtMs = Date.now() - 10_000;
+        await (
+          engine as unknown as {
+            onMessage: (s: unknown, raw: string) => Promise<void>;
+          }
+        ).onMessage(
+          fakeSession,
+          JSON.stringify({
+            op: 'notification',
+            notifications: [{ code: 'location_checkin_need_sign' }],
+          })
+        );
+        assert.equal(submitted.length, 2);
+      } finally {
+        RainClassroomClient.prototype.getLocationCheckInEligibility = origElig;
+        RainClassroomClient.prototype.submitLocationCheckIn = origSubmit;
+        engine.shutdown();
         db.close();
       }
     } finally {
