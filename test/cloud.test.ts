@@ -7,6 +7,9 @@ import { describe, it } from 'node:test';
 import {
   containsPhotoKeyword,
   parseAiJsonObject,
+  repairMalformedJson,
+  salvageAiFieldsByRegex,
+  solveProblemWithVisionAiWithRetry,
   validateChoiceOptions,
 } from '../src/ai/vision_solver.js';
 import { resolveLocationForSignIn } from '../src/campus.js';
@@ -217,6 +220,123 @@ describe('AI solver parsing & validation', () => {
       { courseId: '1', classId: '2', name: '高等数学(上)-2026', teacher: '李' },
     ]);
     assert.equal(hit?.courseId, '1');
+  });
+
+  it('repairs unescaped LaTeX backslashes (e.g. \\neq \\sigma^2), think blocks, raw newlines, and truncated JSON', () => {
+    // 1. 实测《计量经济学》截图报错原样复现
+    const screenshotRaw = `{
+  "options": ["A"],
+  "blanks": [],
+  "textAnswer": "",
+  "requiresHandwritingOrPhoto": false,
+  "confidence": "high",
+  "reason": "异方差指的是随机误差项的方差不是常数，即 $Var(u_i) \\neq \\sigma^2$。"
+}`;
+    const p1 = parseAiJsonObject(screenshotRaw);
+    assert.deepEqual(p1.options, ['A']);
+    assert.ok(String(p1.reason).includes('\\neq'));
+    assert.ok(String(p1.reason).includes('\\sigma^2'));
+
+    // 2. 推理模型 <think> 包裹 + 多种 LaTeX 宏 (\alpha, \beta, \frac, \theta, \right, \underline) + 裸换行 + 尾随逗号
+    const complexRaw = `<think>分析题目公式 $\\alpha + \\beta$...</think>
+\`\`\`json
+{
+  "options": ["C"],
+  "blanks": ["\\frac{1}{2}", "\\theta + \\right"],
+  "reason": "由 \\alpha、\\beta、\\underline{x}
+推导可得",
+}
+\`\`\``;
+    const p2 = parseAiJsonObject(complexRaw);
+    assert.deepEqual(p2.options, ['C']);
+    assert.deepEqual(p2.blanks, ['\\frac{1}{2}', '\\theta + \\right']);
+    assert.ok(String(p2.reason).includes('\\alpha'));
+    assert.ok(String(p2.reason).includes('\\beta'));
+    assert.ok(String(p2.reason).includes('\\underline'));
+
+    // 3. 尾部截断（max_tokens 截断缺闭合引号和 }）
+    const truncatedRaw = `{"options": ["B"], "blanks": [], "confidence": "high", "reason": "根据大数定律，当 n \\to \\infty 时方差趋近于`;
+    const repaired = repairMalformedJson(truncatedRaw);
+    const p3 = parseAiJsonObject(truncatedRaw);
+    assert.ok(repaired.endsWith('"}'));
+    assert.deepEqual(p3.options, ['B']);
+
+    // 4. reason 内出现未转义英文双引号导致完整 JSON 损坏 -> 正则字段打捞兜底成功抢救答案
+    const brokenQuotesRaw = `{"options": ["D"], "reason": "因为"异方差"表示"方差"不相等`;
+    const salvaged = salvageAiFieldsByRegex(brokenQuotesRaw);
+    assert.deepEqual(salvaged?.options, ['D']);
+    const p4 = parseAiJsonObject(brokenQuotesRaw);
+    assert.deepEqual(p4.options, ['D']);
+
+    // 5. 选项文本内容反查回 option.key（AI 把选项内容而非字母填入 options）
+    const revMapped = validateChoiceOptions({
+      rawOptions: ['Var(u_i) ≠ σ²'],
+      validKeys: ['A', 'B', 'C', 'D'],
+      problemType: 1,
+      optionValues: [
+        { key: 'A', value: 'Var(u_i) ≠ σ²' },
+        { key: 'B', value: 'Var(u_i) = σ²' },
+      ],
+    });
+    assert.deepEqual(revMapped, ['A']);
+  });
+
+  it('auto-retries transient AI errors and succeeds via minimal fallback mode', async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { message: 'rate limit' } }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (calls === 2) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '我无法确定' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"options":["A"],"reason":""}' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await solveProblemWithVisionAiWithRetry({
+        config: {
+          enabled: true,
+          providerId: 'custom',
+          baseUrl: 'https://mock.ai.local/v1',
+          apiKey: 'sk-test',
+          model: 'mock-vision',
+          autoSubmitSubjective: false,
+          autoRetryExpired: false,
+        },
+        problem: {
+          problemId: 'p1',
+          problemType: 1,
+          body: '异方差是指（ ）',
+          score: 1,
+          remark: '',
+          options: [
+            { key: 'A', value: 'Var(u_i) ≠ σ²' },
+            { key: 'B', value: 'Var(u_i) = σ²' },
+          ],
+          blanks: [],
+        },
+        courseTitle: '计量经济学',
+        retryDelayMs: [0, 0],
+      });
+      assert.equal(calls, 3);
+      assert.deepEqual(res.options, ['A']);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 

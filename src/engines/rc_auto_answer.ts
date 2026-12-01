@@ -1,7 +1,7 @@
 import WebSocket from 'ws';
 import {
   isAiReady,
-  solveProblemWithVisionAi,
+  solveProblemWithVisionAiWithRetry,
   type AiSolveResult,
 } from '../ai/vision_solver.js';
 import { resolveLocationForSignIn } from '../campus.js';
@@ -724,10 +724,13 @@ export class RcAutoAnswerEngine {
 
   private async ensurePresentationLoaded(
     session: InternalLessonSession,
-    presentationId: string
+    presentationId: string,
+    forceRefresh = false
   ): Promise<PresentationData | null> {
-    const cached = session.presentations.get(presentationId);
-    if (cached) return cached;
+    if (!forceRefresh) {
+      const cached = session.presentations.get(presentationId);
+      if (cached) return cached;
+    }
 
     const account = this.getFreshAccount(session);
     if (!account || !session.bearerToken) return null;
@@ -834,6 +837,20 @@ export class RcAutoAnswerEngine {
         );
       }
 
+      if (!match && presentationId) {
+        await this.ensurePresentationLoaded(session, presentationId, true);
+        match = this.findProblemSlide(session, problemId, presentationId);
+      }
+      if (!match) {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (session.disposed || session.isFinished) return;
+        const targetPres = presentationId ?? session.currentPresentationId;
+        if (targetPres) {
+          await this.ensurePresentationLoaded(session, targetPres, true);
+          match = this.findProblemSlide(session, problemId, targetPres);
+        }
+      }
+
       if (!match) {
         this.logger.warn(
           'rc-ws',
@@ -846,7 +863,7 @@ export class RcAutoAnswerEngine {
         ...match.problem,
         dt: problemDt ?? match.problem.dt,
       };
-      const solveResult = await solveProblemWithVisionAi({
+      const solveResult = await solveProblemWithVisionAiWithRetry({
         config: account.aiConfig,
         problem,
         slide: match.slide,
@@ -960,16 +977,64 @@ export class RcAutoAnswerEngine {
     if (!account || !session.bearerToken) return;
 
     const client = new RainClassroomClient(account);
-    const resp = await client.submitAnswer(session.bearerToken, {
-      problemId: problem.problemId,
-      problemType: problem.problemType,
-      retry: isRetry,
-      options: problem.problemType === 5 ? undefined : solveResult.options,
-      content: problem.problemType === 5 ? solveResult.textAnswer : undefined,
-    });
+    let resp: Record<string, unknown> | null = null;
+    try {
+      resp = await client.submitAnswer(session.bearerToken, {
+        problemId: problem.problemId,
+        problemType: problem.problemType,
+        retry: isRetry,
+        options: problem.problemType === 5 ? undefined : solveResult.options,
+        content: problem.problemType === 5 ? solveResult.textAnswer : undefined,
+      });
+    } catch (err) {
+      this.logger.warn(
+        'rc-ws',
+        `首次交卷网络异常 (${problem.problemId})，1.5s 后重刷 Token 重试: ${String(err)}`
+      );
+      await new Promise((r) => setTimeout(r, 1500));
+      if (session.disposed || session.isFinished) return;
+      try {
+        const refreshed = await client.checkIn(session.lessonId);
+        if (refreshed.code === 0 && refreshed.bearerToken) {
+          session.bearerToken = refreshed.bearerToken;
+        }
+      } catch {
+        // keep previous bearerToken
+      }
+      if (session.bearerToken) {
+        resp = await client.submitAnswer(session.bearerToken, {
+          problemId: problem.problemId,
+          problemType: problem.problemType,
+          retry: isRetry,
+          options: problem.problemType === 5 ? undefined : solveResult.options,
+          content: problem.problemType === 5 ? solveResult.textAnswer : undefined,
+        });
+      }
+    }
 
-    const code = asInt(resp.code);
-    const ok = code === 0 || code === null;
+    let code = resp ? asInt(resp.code) : -1;
+    let ok = resp !== null && (code === 0 || code === null);
+
+    // 若首次交卷非 0 且允许超时补交，自动以 retry=true 补交一次
+    if (!ok && !isRetry && account.aiConfig?.autoRetryExpired && session.bearerToken) {
+      try {
+        const retryResp = await client.submitAnswer(session.bearerToken, {
+          problemId: problem.problemId,
+          problemType: problem.problemType,
+          retry: true,
+          options: problem.problemType === 5 ? undefined : solveResult.options,
+          content: problem.problemType === 5 ? solveResult.textAnswer : undefined,
+        });
+        const retryCode = asInt(retryResp.code);
+        if (retryCode === 0 || retryCode === null) {
+          resp = retryResp;
+          code = retryCode;
+          ok = true;
+        }
+      } catch {
+        // keep original failure
+      }
+    }
     const answerSummary =
       problem.problemType === 5
         ? solveResult.textAnswer.slice(0, 120)
