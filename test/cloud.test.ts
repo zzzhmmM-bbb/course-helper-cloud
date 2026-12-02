@@ -51,8 +51,9 @@ describe('Crypto & ChaoXing signing', () => {
     assert.ok(cipher.startsWith('v1:'));
     assert.equal(box.decrypt(cipher), 'sessionid=abc123; csrftoken=xyz');
 
-    const lastChar = cipher.at(-1);
-    const tampered = `${cipher.slice(0, -1)}${lastChar === 'A' ? 'B' : 'A'}`;
+    const midIdx = Math.floor(cipher.length / 2);
+    const midChar = cipher[midIdx];
+    const tampered = `${cipher.slice(0, midIdx)}${midChar === 'A' ? 'B' : 'A'}${cipher.slice(midIdx + 1)}`;
     assert.throws(() => box.decrypt(tampered));
   });
 
@@ -1550,6 +1551,7 @@ describe('RainClassroom same-class reopen guard (防试探重签护航)', () => 
           startedAt: new Date().toISOString(),
           lastActivityAt: new Date().toISOString(),
           midClassLocationInFlight: false,
+          midClassLocationSigned: false,
           lastMidClassLocationAtMs: 0,
         };
 
@@ -1597,10 +1599,198 @@ describe('RainClassroom same-class reopen guard (防试探重签护航)', () => 
           })
         );
         assert.equal(submitted.length, 2);
+        assert.equal(fakeSession.midClassLocationSigned, true);
+
+        // 4) 收到 locationcheckinend 立即重置已签状态与冷却，使同一堂课第 2/N 轮定位签到可立即自动补签
+        await (
+          engine as unknown as {
+            onMessage: (s: unknown, raw: string) => Promise<void>;
+          }
+        ).onMessage(
+          fakeSession,
+          JSON.stringify({
+            op: 'locationcheckinend',
+          })
+        );
+        assert.equal(fakeSession.midClassLocationSigned, false);
+        assert.equal(fakeSession.lastMidClassLocationAtMs, 0);
+
+        await (
+          engine as unknown as {
+            onMessage: (s: unknown, raw: string) => Promise<void>;
+          }
+        ).onMessage(
+          fakeSession,
+          JSON.stringify({
+            op: 'locationcheckin',
+            lat: 22.0499,
+            lng: 113.4013,
+          })
+        );
+        assert.equal(submitted.length, 3);
+        assert.equal(fakeSession.midClassLocationSigned, true);
       } finally {
         RainClassroomClient.prototype.getLocationCheckInEligibility = origElig;
         RainClassroomClient.prototype.submitLocationCheckIn = origSubmit;
         engine.shutdown();
+        db.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('catches up delayed mid-class and multi-round location check-ins via 30s HTTP guard poll', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-loc-catchup-'));
+    try {
+      const cfg = loadConfig({
+        DATA_DIR: tmpDir,
+        ACCESS_CODE: 'loc-catchup-code',
+        ENCRYPTION_KEY: 'loc-catchup-encryption-key-32-bytes!',
+      });
+      const logger = new Logger('error');
+      const db = new CloudDatabase({
+        dataDir: cfg.dataDir,
+        encryptionKey: cfg.encryptionKey,
+      });
+      const rcAutoAnswer = new RcAutoAnswerEngine(db, logger);
+      const cachedTokens = new Map<string, string>();
+      rcAutoAnswer.attachLesson = async (params) => {
+        if (params.bearerToken) {
+          cachedTokens.set(
+            `${params.account.accountKey}::${params.lessonId}`,
+            params.bearerToken
+          );
+        }
+      };
+      rcAutoAnswer.getBearerToken = (accountKey, lessonId) =>
+        cachedTokens.get(`${accountKey}::${lessonId}`) ?? null;
+
+      let pendingRound = 0;
+      const checkedInIds: string[] = [];
+      const locationSubmitted: Array<{ lessonId: string; address: string }> = [];
+
+      const scheduler = new CloudSchedulerEngine(
+        cfg,
+        db,
+        rcAutoAnswer,
+        logger,
+        () => ({
+          async getAllEnrolledCourses() {
+            return [];
+          },
+          async getOnLesson() {
+            return [
+              {
+                lessonId: 'L501',
+                courseId: '9501',
+                classroomId: '8501',
+                courseName: '计量经济学',
+              },
+            ];
+          },
+          async checkIn(lessonId: string) {
+            checkedInIds.push(lessonId);
+            return {
+              code: 0,
+              bearerToken: `bt_${lessonId}`,
+              lessonToken: `lt_${lessonId}`,
+            };
+          },
+          async getLocationCheckInEligibility() {
+            if (pendingRound > 0) {
+              return {
+                code: 0,
+                msg: 'ok',
+                needLocationSignIn: true,
+                signed: false,
+                canSign: true,
+                centerLat: 22.0502,
+                centerLng: 113.4015,
+                radius: 100,
+                address: '明德楼B302',
+                raw: {},
+              };
+            }
+            return {
+              code: 0,
+              msg: 'ok',
+              needLocationSignIn: false,
+              signed: true,
+              canSign: false,
+              centerLat: null,
+              centerLng: null,
+              radius: null,
+              address: null,
+              raw: {},
+            };
+          },
+          async submitLocationCheckIn(
+            _bearerToken: string,
+            lessonId: string,
+            _lat: number,
+            _lng: number,
+            address: string
+          ) {
+            locationSubmitted.push({ lessonId, address });
+            pendingRound = 0;
+            return { code: 0 };
+          },
+        })
+      );
+
+      try {
+        const t0 = Date.now();
+        db.seedNewAccount({
+          accountKey: 'rc:changjiang_99001',
+          platform: 'rainClassroom',
+          server: 'changjiang',
+          uid: '99001',
+          name: '测试同学',
+          cookies: { sessionid: 'sess_catchup_12345' },
+          config: { timetable: [], reservations: [] },
+          device: { deviceId: 'dev_tablet_99001' },
+        });
+        // 初始护航：已普通进班 L501（尚未开启位置签到）
+        db.upsertRcLessonGuard({
+          accountKey: 'rc:changjiang_99001',
+          lessonId: 'L501',
+          courseId: '9501',
+          classroomId: '8501',
+          courseTitle: '计量经济学',
+          classroom: '明德楼B302',
+          expireAtMs: t0 + 90 * 60 * 1000,
+          nowMs: t0,
+        });
+
+        // 1) 开课 0s：尚未开启定位，补签计数仍为 0，且重建一次 bearerToken/WS
+        await scheduler.tick(t0);
+        assert.equal(locationSubmitted.length, 0);
+        assert.deepEqual(checkedInIds, ['L501']);
+
+        // 2) 开课 15s 后老师补开第 1 轮位置签到：未满 30s 节流窗不刷接口
+        pendingRound = 1;
+        await scheduler.tick(t0 + 15_000);
+        assert.equal(locationSubmitted.length, 0);
+
+        // 3) 到达 35s：HTTP 兜底巡检自动识别并补签第 1 轮（复用已有 bearerToken，不重复 checkIn）
+        await scheduler.tick(t0 + 35_000);
+        assert.equal(locationSubmitted.length, 1);
+        assert.equal(locationSubmitted[0].lessonId, 'L501');
+        assert.equal(locationSubmitted[0].address, '明德楼B302');
+        assert.deepEqual(checkedInIds, ['L501']);
+
+        // 4) 70s 后老师再开第 2 轮位置签到：HTTP 兜底巡检再次自动补签，且不误增 reopenCount
+        pendingRound = 2;
+        await scheduler.tick(t0 + 70_000);
+        assert.equal(locationSubmitted.length, 2);
+        const guards = db.getActiveRcLessonGuards('rc:changjiang_99001', t0 + 70_000);
+        assert.equal(guards.length, 1);
+        assert.equal(guards[0].reopenCount, 0);
+        assert.equal(guards[0].lastLocation?.address, '明德楼B302');
+      } finally {
+        scheduler.stop();
+        rcAutoAnswer.shutdown();
         db.close();
       }
     } finally {

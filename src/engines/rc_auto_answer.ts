@@ -54,6 +54,7 @@ interface InternalLessonSession {
   startedAt: string;
   lastActivityAt: string;
   midClassLocationInFlight: boolean;
+  midClassLocationSigned: boolean;
   lastMidClassLocationAtMs: number;
 }
 
@@ -99,6 +100,28 @@ export class RcAutoAnswerEngine {
     const key = RcAutoAnswerEngine.buildSessionKey(accountKey, lessonId);
     const s = this.sessions.get(key);
     return Boolean(s && !s.disposed && !s.isFinished);
+  }
+
+  getBearerToken(accountKey: string, lessonId: string): string | null {
+    const key = RcAutoAnswerEngine.buildSessionKey(accountKey, lessonId);
+    const s = this.sessions.get(key);
+    if (!s || s.disposed || s.isFinished) return null;
+    return s.bearerToken;
+  }
+
+  markMidClassLocationSigned(
+    accountKey: string,
+    lessonId: string,
+    location?: RcLessonGuardLocation | null
+  ): void {
+    const key = RcAutoAnswerEngine.buildSessionKey(accountKey, lessonId);
+    const s = this.sessions.get(key);
+    if (!s || s.disposed || s.isFinished) return;
+    s.midClassLocationSigned = true;
+    s.lastMidClassLocationAtMs = Date.now();
+    if (location) {
+      s.guardLocationFallback = location;
+    }
   }
 
   isLessonFinished(accountKey: string, lessonId: string): boolean {
@@ -276,6 +299,7 @@ export class RcAutoAnswerEngine {
       startedAt: nowIso,
       lastActivityAt: nowIso,
       midClassLocationInFlight: false,
+      midClassLocationSigned: false,
       lastMidClassLocationAtMs: 0,
     };
 
@@ -529,6 +553,13 @@ export class RcAutoAnswerEngine {
         break;
       }
 
+      case 'locationcheckinend': {
+        // 本轮位置签到结束时立即重置状态，确保同堂课第 2/N 轮定位签到可立即自动补签
+        session.midClassLocationSigned = false;
+        session.lastMidClassLocationAtMs = 0;
+        break;
+      }
+
       case 'notification': {
         const notifications = Array.isArray(data.notifications)
           ? data.notifications
@@ -575,6 +606,9 @@ export class RcAutoAnswerEngine {
       );
       if (!requiresPendingLocationSignIn(eligibility)) return;
 
+      // 服务端明确返回待签（含未下发 locationcheckinend 的新一轮定位），先清除旧轮标记
+      session.midClassLocationSigned = false;
+
       const preset =
         (session.courseId
           ? account.courseLocations[session.courseId] ?? null
@@ -604,7 +638,13 @@ export class RcAutoAnswerEngine {
         loc.address
       );
       if (asInt(res.code) === 0) {
+        session.midClassLocationSigned = true;
         session.lastMidClassLocationAtMs = Date.now();
+        session.guardLocationFallback = {
+          address: loc.address,
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+        };
         this.db.addLog({
           accountKey: account.accountKey,
           accountName: account.name,

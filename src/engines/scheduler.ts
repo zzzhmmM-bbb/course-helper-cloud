@@ -91,6 +91,7 @@ export class CloudSchedulerEngine {
   private isTicking = false;
   private readonly courseCache = new Map<string, CourseCacheEntry>();
   private readonly loggedManualActives = new Set<string>();
+  private readonly lastGuardLocationCheckAtMs = new Map<string, number>();
   private readonly rcClientFactory: RcClientFactory;
 
   constructor(
@@ -261,11 +262,10 @@ export class CloudSchedulerEngine {
     }, waitMs);
   }
 
-  async tick(): Promise<void> {
+  async tick(nowMs = Date.now()): Promise<void> {
     if (this.isTicking) return;
     this.isTicking = true;
     try {
-      const nowMs = Date.now();
       const accounts = this.db.getAllAccounts();
 
       // 按账号独立并发处理，单账号异常互不影响
@@ -457,6 +457,131 @@ export class CloudSchedulerEngine {
     return { ok: true, checkRes, signDetail, usedLocation };
   }
 
+  private async checkActiveGuardLessonLocation(params: {
+    client: RcSchedulerClientLike;
+    account: StoredAccount;
+    lessonId: string;
+    courseId: string;
+    courseName: string;
+    classroom: string;
+    guard: RcLessonGuardRecord | null | undefined;
+    nowMs: number;
+  }): Promise<void> {
+    const {
+      client,
+      account,
+      lessonId,
+      courseId,
+      courseName,
+      classroom,
+      guard,
+      nowMs,
+    } = params;
+    if (this.rcAutoAnswer.isLessonFinished(account.accountKey, lessonId)) {
+      return;
+    }
+
+    const locKey = `${account.accountKey}::${lessonId}`;
+    const lastAt = this.lastGuardLocationCheckAtMs.get(locKey) ?? 0;
+    if (lastAt > 0 && nowMs - lastAt < 30_000) {
+      return;
+    }
+    this.lastGuardLocationCheckAtMs.set(locKey, nowMs);
+    if (this.lastGuardLocationCheckAtMs.size > 120) {
+      for (const [k, ts] of this.lastGuardLocationCheckAtMs.entries()) {
+        if (nowMs - ts > 6 * 60 * 60 * 1000) {
+          this.lastGuardLocationCheckAtMs.delete(k);
+        }
+      }
+    }
+
+    let bearerToken = this.rcAutoAnswer.getBearerToken(
+      account.accountKey,
+      lessonId
+    );
+    if (!bearerToken) {
+      const checkRes = await client.checkIn(lessonId);
+      if (checkRes.code !== 0 || !checkRes.bearerToken) return;
+      bearerToken = checkRes.bearerToken;
+      if (!this.rcAutoAnswer.isWatching(account.accountKey, lessonId)) {
+        await this.rcAutoAnswer.attachLesson({
+          account,
+          lessonId,
+          courseId,
+          courseTitle: courseName,
+          classroom,
+          bearerToken: checkRes.bearerToken,
+          lessonToken: checkRes.lessonToken,
+          watchOnly: !isAiReady(account.aiConfig),
+          guardLocationFallback: guard?.lastLocation ?? null,
+        });
+      }
+    }
+
+    const eligibility = await client.getLocationCheckInEligibility(bearerToken);
+    if (!requiresPendingLocationSignIn(eligibility)) return;
+
+    const fallbackLoc = guard?.lastLocation ?? null;
+    const preset =
+      (courseId ? account.courseLocations[courseId] ?? null : null) ??
+      (fallbackLoc
+        ? {
+            address: fallbackLoc.address,
+            latitude: fallbackLoc.latitude,
+            longitude: fallbackLoc.longitude,
+            coordType: 'gcj02' as const,
+          }
+        : null);
+    const loc = resolveLocationForSignIn({
+      targetCoord: 'gcj02',
+      preset,
+      teacherLat: eligibility?.centerLat,
+      teacherLng: eligibility?.centerLng,
+      teacherAddress: eligibility?.address,
+      classroom,
+    });
+
+    const submitRes = await client.submitLocationCheckIn(
+      bearerToken,
+      lessonId,
+      loc.latitude,
+      loc.longitude,
+      loc.address
+    );
+    if (Number(submitRes.code) === 0) {
+      const usedLoc: RcLessonGuardLocation = {
+        address: loc.address,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+      };
+      if (guard) {
+        this.db.recordRcGuardReopenSigned(
+          account.accountKey,
+          guard.guardKey,
+          lessonId,
+          usedLoc,
+          nowMs
+        );
+      }
+      this.rcAutoAnswer.markMidClassLocationSigned(
+        account.accountKey,
+        lessonId,
+        usedLoc
+      );
+      this.db.addLog({
+        accountKey: account.accountKey,
+        accountName: account.name,
+        platform: 'rainClassroom',
+        category: 'location',
+        level: 'success',
+        title: `课中补签定位成功《${courseName}》`,
+        detail: `HTTP巡检检测到课中位置签到，已自动提交定位 (${loc.address}, 来源: ${loc.source})`,
+        courseName,
+        lessonId,
+      });
+    }
+  }
+
   private matchGuardLessonItems(
     guard: RcLessonGuardRecord,
     onLessons: RcOnLessonItem[]
@@ -594,13 +719,26 @@ export class CloudSchedulerEngine {
       );
 
       if (alreadySigned) {
-        // 已签过该堂课：若已记录或正在监听/已下课则跳过；否则视为老师重开/连堂下半场，执行全闭环补签（含定位！）
+        if (this.rcAutoAnswer.isLessonFinished(account.accountKey, matchedLessonId)) {
+          handledLessonIds.add(matchedLessonId);
+          continue;
+        }
+        // 已签过该堂课且仍在课堂中：定期兜底核查延迟开启或第 2/N 轮位置签到
         if (
           existingGuard?.signedLessonIds.includes(matchedLessonId) ||
-          this.rcAutoAnswer.isWatching(account.accountKey, matchedLessonId) ||
-          this.rcAutoAnswer.isLessonFinished(account.accountKey, matchedLessonId)
+          this.rcAutoAnswer.isWatching(account.accountKey, matchedLessonId)
         ) {
           handledLessonIds.add(matchedLessonId);
+          await this.checkActiveGuardLessonLocation({
+            client,
+            account,
+            lessonId: matchedLessonId,
+            courseId: targetCourseId,
+            courseName: slot.course.name,
+            classroom: slot.course.classroom,
+            guard: existingGuard,
+            nowMs,
+          });
           continue;
         }
 
@@ -616,6 +754,10 @@ export class CloudSchedulerEngine {
         if (!outcome.ok || !outcome.checkRes) continue;
 
         handledLessonIds.add(matchedLessonId);
+        this.lastGuardLocationCheckAtMs.set(
+          `${account.accountKey}::${matchedLessonId}`,
+          nowMs
+        );
         const expireAtMs = Math.max(
           slot.endEpochMs + 15 * 60 * 1000,
           computeClassSessionGuardExpiryUtc8({
@@ -724,6 +866,10 @@ export class CloudSchedulerEngine {
       });
 
       // 自动挂载 WS（开 AI 则答题+课中定位+下课感知；未开 AI 也轻量监听课中定位+下课秒级重检）
+      this.lastGuardLocationCheckAtMs.set(
+        `${account.accountKey}::${matchedLessonId}`,
+        nowMs
+      );
       await this.rcAutoAnswer.attachLesson({
         account,
         lessonId: matchedLessonId,
@@ -747,14 +893,29 @@ export class CloudSchedulerEngine {
       for (const item of matchedItems) {
         if (
           handledLessonIds.has(item.lessonId) ||
-          guard.signedLessonIds.includes(item.lessonId) ||
-          this.rcAutoAnswer.isWatching(account.accountKey, item.lessonId) ||
           this.rcAutoAnswer.isLessonFinished(account.accountKey, item.lessonId)
         ) {
           continue;
         }
-
         const displayName = guard.courseTitle || item.courseName || '雨课堂课程';
+        if (
+          guard.signedLessonIds.includes(item.lessonId) ||
+          this.rcAutoAnswer.isWatching(account.accountKey, item.lessonId)
+        ) {
+          handledLessonIds.add(item.lessonId);
+          await this.checkActiveGuardLessonLocation({
+            client,
+            account,
+            lessonId: item.lessonId,
+            courseId: item.courseId || guard.courseId,
+            courseName: displayName,
+            classroom: guard.classroom,
+            guard,
+            nowMs,
+          });
+          continue;
+        }
+
         const outcome = await this.performRcCheckInAndLocation({
           client,
           account,
@@ -767,6 +928,10 @@ export class CloudSchedulerEngine {
         if (!outcome.ok || !outcome.checkRes) continue;
 
         handledLessonIds.add(item.lessonId);
+        this.lastGuardLocationCheckAtMs.set(
+          `${account.accountKey}::${item.lessonId}`,
+          nowMs
+        );
         const updatedGuard = this.db.recordRcGuardReopenSigned(
           account.accountKey,
           guard.guardKey,
